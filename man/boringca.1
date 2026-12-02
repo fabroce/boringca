@@ -18,6 +18,15 @@ boringca \- quickly create a CA and issue child certificates
 [\fIOPTIONS\fR]
 .br
 .B boringca
+.B list
+[\fIOPTIONS\fR]
+.br
+.B boringca
+.B renew
+.I name
+[\fIOPTIONS\fR]
+.br
+.B boringca
 .B install\-trust
 [\fIOPTIONS\fR]
 .br
@@ -45,6 +54,8 @@ for \fBboringca issue\fR \fIname\fR, and accepts the same options. The
 \fBinit\fR and \fBissue\fR subcommands below give full control over every
 option. Options may also be given as \fB\-\-option=value\fR, and
 \fB\-h\fR/\fB\-\-help\fR is accepted after any subcommand.
+\fBlist\fR shows the CA and every issued certificate with its expiry
+date, and \fBrenew\fR reissues a certificate as it was.
 \fBinstall\-trust\fR adds the CA to the system trust store, and
 \fBuninstall\-trust\fR removes it again; see
 .B TRUSTING THE CA
@@ -99,6 +110,28 @@ CA store directory (default: \fB$BORINGCA_HOME\fR or \fI~/.boringca\fR).
 .B \-\-force
 Replace an existing certificate with the same \fIname\fR (without it,
 issuing an existing name fails).
+.SH LIST
+.B boringca list
+prints the CA and the certificates in \fIcerts/\fR (name, Common Name,
+expiry date and days left). Expired or unreadable certificates are shown
+in red, those expiring within 30 days in orange; colours are only used
+when the output is a terminal and \fBNO_COLOR\fR is not set. It ends
+with the \fBrenew\fR commands to run, if any. Accepts \fB\-\-dir\fR.
+.SH RENEW OPTIONS
+.B boringca renew
+.I name
+reads the Common Name, Subject Alternative Names and server/client
+extended key usage back from \fIcerts/<name>.crt\fR and issues a new
+certificate with them, signed by the current CA, with a new key pair:
+both \fIprivate/<name>.key\fR and \fIcerts/<name>.crt\fR are replaced.
+A certificate holding anything \fBboringca issue\fR can't produce is
+refused; reissue it with \fBissue \-\-force\fR instead.
+.TP
+.BI \-\-days " n"
+Validity in days, capped to the CA's own expiry (default: 825).
+.TP
+.BI \-\-dir " path"
+CA store directory (default: \fB$BORINGCA_HOME\fR or \fI~/.boringca\fR).
 .SH INSTALL\-TRUST AND UNINSTALL\-TRUST OPTIONS
 .TP
 .BI \-\-dir " path"
@@ -125,6 +158,9 @@ Issued certificate.
 .TP
 .B BORINGCA_HOME
 Default CA store directory, used when \fB\-\-dir\fR is not given.
+.TP
+.B NO_COLOR
+When set to a non-empty value, \fBlist\fR never uses colours.
 .SH TRUSTING THE CA
 Run
 .B boringca install\-trust
@@ -218,6 +254,8 @@ currently supported.
 boringca init --cn "Home Lab CA"
 boringca issue nas --san dns:nas.lan,ip:192.168.1.10
 boringca issue laptop --client --cn "fabrice@laptop"
+boringca list
+boringca renew nas
 boringca install-trust
 boringca uninstall-trust
 .EE

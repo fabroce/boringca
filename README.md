@@ -82,6 +82,36 @@ Browser trust stores (best effort, no sudo needed):
   Chromium/Chrome (~/.pki/nssdb): installed
 ```
 
+### Listing and renewing certificates
+
+```console
+$ boringca list
+Store: /home/user/.boringca
+
+NAME     CN           EXPIRES     STATUS
+(CA)     Home Lab CA  2036-11-28  3648 days left
+laptop   user@laptop  2029-03-05  823 days left
+nas      nas.lan      2026-12-13  10 days left
+old      old.lan      2026-11-20  expired 12 days ago
+
+To renew, run:
+    boringca renew nas
+    boringca renew old
+
+$ boringca renew nas
+Renewing 'nas' with a new key (keeping CN="nas.lan", SAN=dns:nas.lan,ip:192.168.1.10, EKU=serverAuth) ...
+```
+
+`list` shows expired (or unreadable) certificates in red and those
+expiring within 30 days in orange -- only on a terminal, and never when
+`NO_COLOR` is set.
+
+`renew <name>` reads the CN, SANs and server/client usage back from the
+existing certificate and reissues it with a fresh key pair and validity
+(`--days`, default 825, still capped to the CA's expiry) -- no need to
+remember the options it was first issued with. It replaces both
+`private/<name>.key` and `certs/<name>.crt`, so deploy both again.
+
 `boringca <name>` is exactly `boringca issue <name>` and accepts the same
 options. Run `boringca --help` (or `boringca <command> --help`) for the
 full option list.

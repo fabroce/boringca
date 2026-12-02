@@ -50,6 +50,8 @@ fn main() -> ExitCode {
         }
         Some("init") => cmd_init(&args[1..]),
         Some("issue") => cmd_issue(&args[1..]),
+        Some("list") => cmd_list(&args[1..]),
+        Some("renew") => cmd_renew(&args[1..]),
         Some("install-trust") => cmd_install_trust(&args[1..]),
         Some("uninstall-trust") => cmd_uninstall_trust(&args[1..]),
         Some(_) => quick_issue(&args),
@@ -81,6 +83,8 @@ QUICK START:
 ADVANCED USAGE:
     boringca init            [OPTIONS]   (Re)create the root CA explicitly
     boringca issue    <name> [OPTIONS]   Issue a certificate with full control
+    boringca list            [OPTIONS]   List the CA and certificates with their expiry
+    boringca renew    <name> [OPTIONS]   Reissue a certificate (new key, same names)
     boringca install-trust   [OPTIONS]   Trust the CA system-wide (uses sudo)
     boringca uninstall-trust [OPTIONS]   Remove that trust again (uses sudo)
     boringca help                        Show this help (also -h/--help)
@@ -94,8 +98,19 @@ INIT OPTIONS:
     --dir <path>      CA store directory                  [default: $BORINGCA_HOME or ~/.boringca]
     --force           Overwrite an existing CA in --dir
 
-INSTALL-TRUST / UNINSTALL-TRUST OPTIONS:
+LIST / INSTALL-TRUST / UNINSTALL-TRUST OPTIONS:
     --dir <path>      CA store directory                  [default: $BORINGCA_HOME or ~/.boringca]
+
+    list shows expired certificates in red and those expiring within
+    {warn_days} days in orange (colours only on a terminal, unless $NO_COLOR is set).
+
+RENEW OPTIONS:
+    <name>            Name of the certificate to renew (as shown by "list")
+    --days <n>        Validity in days, capped to the CA's [default: {leaf_days}]
+    --dir <path>      CA store directory                  [default: $BORINGCA_HOME or ~/.boringca]
+
+    renew keeps the certificate's CN, SANs and server/client usage, and
+    replaces both its key and certificate.
 
 ISSUE OPTIONS:
     <name>            Short name for the certificate (used for file names)
@@ -115,6 +130,8 @@ EXAMPLES:
     boringca init --cn "Home Lab CA"
     boringca issue nas --san dns:nas.lan,ip:192.168.1.10
     boringca issue laptop --client --cn "user@laptop"
+    boringca list
+    boringca renew nas
     boringca install-trust
     boringca uninstall-trust
 
@@ -135,6 +152,7 @@ easy-rsa, HashiCorp Vault PKI, ...).
         ca_cn = DEFAULT_CA_CN,
         ca_days = DEFAULT_CA_DAYS,
         leaf_days = DEFAULT_LEAF_DAYS,
+        warn_days = EXPIRY_WARNING_DAYS,
     );
 }
 
@@ -434,6 +452,8 @@ struct CertInfo<'a> {
     subject: &'a [u8],
     spki: &'a [u8],
     not_after: OffsetDateTime,
+    /// Contents of the extensions SEQUENCE (empty when there are none).
+    extensions: &'a [u8],
 }
 
 fn parse_certificate(der: &[u8]) -> Option<CertInfo<'_>> {
@@ -451,10 +471,95 @@ fn parse_certificate(der: &[u8]) -> Option<CertInfo<'_>> {
     let (0x30, issuer, rest) = der_next(rest)? else { return None };
     let (0x30, validity, rest) = der_next(rest)? else { return None };
     let (0x30, subject, rest) = der_next(rest)? else { return None };
-    let (0x30, spki, _) = der_next(rest)? else { return None };
+    let (0x30, spki, mut rest) = der_next(rest)? else { return None };
+    // Optional issuerUniqueID [1] and subjectUniqueID [2], then the
+    // extensions [3].
+    let mut extensions: &[u8] = &[];
+    while !rest.is_empty() {
+        let (tag, content, next) = der_next(rest)?;
+        rest = next;
+        if tag == 0xa3 {
+            let (0x30, list, _) = der_next(content)? else { return None };
+            extensions = list;
+        }
+    }
     let (_, _, validity) = der_next(validity)?; // notBefore
     let (tag, not_after, _) = der_next(validity)?;
-    Some(CertInfo { issuer, subject, spki, not_after: parse_der_time(tag, not_after)? })
+    Some(CertInfo { issuer, subject, spki, not_after: parse_der_time(tag, not_after)?, extensions })
+}
+
+const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11]; // 2.5.29.17
+const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25]; // 2.5.29.37
+const OID_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]; // 1.3.6.1.5.5.7.3.1
+const OID_CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]; // 1.3.6.1.5.5.7.3.2
+
+/// The (OID, value) pairs of a certificate's extensions; None if malformed.
+fn parse_extensions(mut extensions: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    let mut out = Vec::new();
+    while !extensions.is_empty() {
+        let (0x30, extension, rest) = der_next(extensions)? else { return None };
+        extensions = rest;
+        let (0x06, oid, fields) = der_next(extension)? else { return None };
+        // An optional "critical" BOOLEAN, then the value as an OCTET STRING.
+        let (mut tag, mut value, rest) = der_next(fields)?;
+        if tag == 0x01 {
+            (tag, value, _) = der_next(rest)?;
+        }
+        if tag != 0x04 {
+            return None;
+        }
+        out.push((oid, value));
+    }
+    Some(out)
+}
+
+/// A SubjectAltName extension value as rcgen SAN entries, plus the same
+/// list in --san syntax for display. None if it holds a name type boringca
+/// can't issue (or is malformed).
+fn parse_san_extension(value: &[u8]) -> Option<(Vec<SanType>, String)> {
+    let (0x30, mut names, _) = der_next(value)? else { return None };
+    let (mut sans, mut labels) = (Vec::new(), Vec::new());
+    while !names.is_empty() {
+        let (tag, name, rest) = der_next(names)?;
+        names = rest;
+        let ia5 = || Ia5String::try_from(std::str::from_utf8(name).ok()?.to_string()).ok();
+        let (san, label) = match tag {
+            0x81 => (SanType::Rfc822Name(ia5()?), "email"),
+            0x82 => (SanType::DnsName(ia5()?), "dns"),
+            0x86 => (SanType::URI(ia5()?), "uri"),
+            0x87 => {
+                let ip = match name.len() {
+                    4 => IpAddr::from(<[u8; 4]>::try_from(name).ok()?),
+                    16 => IpAddr::from(<[u8; 16]>::try_from(name).ok()?),
+                    _ => return None,
+                };
+                labels.push(format!("ip:{ip}"));
+                sans.push(SanType::IpAddress(ip));
+                continue;
+            }
+            _ => return None,
+        };
+        labels.push(format!("{label}:{}", std::str::from_utf8(name).ok()?));
+        sans.push(san);
+    }
+    Some((sans, labels.join(",")))
+}
+
+/// An ExtendedKeyUsage extension value as boringca's server/client
+/// choice. None if it holds any other purpose (or none, or is malformed).
+fn parse_eku_extension(value: &[u8]) -> Option<(Vec<ExtendedKeyUsagePurpose>, &'static str)> {
+    let (0x30, mut oids, _) = der_next(value)? else { return None };
+    let (mut server, mut client) = (false, false);
+    while !oids.is_empty() {
+        let (0x06, oid, rest) = der_next(oids)? else { return None };
+        oids = rest;
+        match oid {
+            OID_SERVER_AUTH => server = true,
+            OID_CLIENT_AUTH => client = true,
+            _ => return None,
+        }
+    }
+    (server || client).then(|| eku_for(server, client))
 }
 
 /// The Common Name in a DER-encoded Name, if any.
@@ -1290,12 +1395,9 @@ fn parse_issue_args(raw: &[String]) -> Result<IssueRequest, String> {
 
     let kinds: Vec<&str> = ["server", "client", "both"].into_iter().filter(|s| args.switches.contains(*s)).collect();
     let (eku, eku_label) = match kinds.as_slice() {
-        [] | ["server"] => (vec![ExtendedKeyUsagePurpose::ServerAuth], "serverAuth"),
-        ["client"] => (vec![ExtendedKeyUsagePurpose::ClientAuth], "clientAuth"),
-        ["both"] => (
-            vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth],
-            "serverAuth,clientAuth",
-        ),
+        [] | ["server"] => eku_for(true, false),
+        ["client"] => eku_for(false, true),
+        ["both"] => eku_for(true, true),
         _ => return Err("--server, --client and --both are mutually exclusive".to_string()),
     };
 
@@ -1309,6 +1411,19 @@ fn parse_issue_args(raw: &[String]) -> Result<IssueRequest, String> {
     };
 
     Ok(IssueRequest { name, dir, cn, days, eku, eku_label, san, sans, force: args.switches.contains("force") })
+}
+
+/// The extendedKeyUsage of a server and/or client certificate, with its
+/// label for display. At least one of `server` and `client` must be set.
+fn eku_for(server: bool, client: bool) -> (Vec<ExtendedKeyUsagePurpose>, &'static str) {
+    match (server, client) {
+        (true, false) => (vec![ExtendedKeyUsagePurpose::ServerAuth], "serverAuth"),
+        (false, true) => (vec![ExtendedKeyUsagePurpose::ClientAuth], "clientAuth"),
+        _ => (
+            vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth],
+            "serverAuth,clientAuth",
+        ),
+    }
 }
 
 fn cmd_issue(raw: &[String]) -> Result<(), String> {
@@ -1386,6 +1501,227 @@ fn issue(req: IssueRequest) -> Result<(), String> {
     println!("  cert: {}", crt_path.display());
     println!("  SAN:  {}", san.as_deref().unwrap_or("(none)"));
     Ok(())
+}
+
+// ---------------------------------------------------------------------
+// boringca list
+// ---------------------------------------------------------------------
+
+/// Certificates expiring within this many days are flagged by "list".
+const EXPIRY_WARNING_DAYS: i64 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expiry {
+    Valid,
+    Soon,
+    Expired,
+    Unreadable,
+}
+
+/// How a certificate expiring at `not_after` stands at `now`, with a
+/// short description ("12 days left", "expired 3 days ago", ...).
+fn expiry_status(not_after: OffsetDateTime, now: OffsetDateTime) -> (Expiry, String) {
+    let plural = |n: i64| if n == 1 { "" } else { "s" };
+    if not_after <= now {
+        let days = (now - not_after).whole_days();
+        let text = match days {
+            0 => "expired today".to_string(),
+            n => format!("expired {n} day{} ago", plural(n)),
+        };
+        return (Expiry::Expired, text);
+    }
+    let days = (not_after - now).whole_days();
+    let text = match days {
+        0 => "expires today".to_string(),
+        n => format!("{n} day{} left", plural(n)),
+    };
+    (if days <= EXPIRY_WARNING_DAYS { Expiry::Soon } else { Expiry::Valid }, text)
+}
+
+/// Colour the output only for a terminal, and never when $NO_COLOR is set
+/// (https://no-color.org).
+fn use_color() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+}
+
+/// One line of the "list" table.
+struct ListRow {
+    name: String,
+    cn: String,
+    expires: String,
+    expiry: Expiry,
+    status: String,
+}
+
+fn list_row(name: String, path: &Path, now: OffsetDateTime) -> ListRow {
+    let info = read_cert_der(path)
+        .ok()
+        .and_then(|der| parse_certificate(&der).map(|info| (name_common_name(info.subject), info.not_after)));
+    match info {
+        Some((cn, not_after)) => {
+            let (expiry, status) = expiry_status(not_after, now);
+            ListRow { name, cn: cn.unwrap_or_default(), expires: not_after.date().to_string(), expiry, status }
+        }
+        None => ListRow {
+            name,
+            cn: "?".to_string(),
+            expires: "?".to_string(),
+            expiry: Expiry::Unreadable,
+            status: "unreadable certificate".to_string(),
+        },
+    }
+}
+
+/// The CA and the certificates issued in `dir` (sorted by name).
+fn list_rows(dir: &Path, now: OffsetDateTime) -> Result<Vec<ListRow>, String> {
+    let ca_crt_path = dir.join("ca.crt");
+    if !ca_crt_path.exists() {
+        return Err(format!(
+            "no CA found in {} -- run 'boringca init' first (or pass --dir)",
+            dir.display()
+        ));
+    }
+    let mut rows = vec![list_row("(CA)".to_string(), &ca_crt_path, now)];
+
+    let certs_dir = dir.join("certs");
+    let mut names: Vec<String> = match fs::read_dir(&certs_dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str()?.strip_suffix(".crt").map(str::to_string))
+            .filter(|name| validate_name(name).is_ok()) // skips staging files
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("failed to read {}: {e}", certs_dir.display())),
+    };
+    names.sort();
+    for name in names {
+        let path = certs_dir.join(format!("{name}.crt"));
+        rows.push(list_row(name, &path, now));
+    }
+    Ok(rows)
+}
+
+fn cmd_list(raw: &[String]) -> Result<(), String> {
+    let args = parse_args(raw, &["dir"], &[], 0)?;
+    let dir = ca_dir(args.flags.get("dir"))?;
+    let rows = list_rows(&dir, OffsetDateTime::now_utc())?;
+    let color = use_color();
+
+    let width = |header: &str, field: fn(&ListRow) -> &str| {
+        rows.iter().map(|r| field(r).chars().count()).chain([header.len()]).max().unwrap_or(0)
+    };
+    let name_w = width("NAME", |r| &r.name);
+    let cn_w = width("CN", |r| &r.cn);
+    let expires_w = width("EXPIRES", |r| &r.expires);
+    let pad = |s: &str, w: usize| format!("{s}{}", " ".repeat(w.saturating_sub(s.chars().count())));
+
+    println!("Store: {}", dir.display());
+    println!();
+    println!("{}  {}  {}  STATUS", pad("NAME", name_w), pad("CN", cn_w), pad("EXPIRES", expires_w));
+    for row in &rows {
+        let status = match (color, row.expiry) {
+            (true, Expiry::Expired | Expiry::Unreadable) => format!("\x1b[1;31m{}\x1b[0m", row.status),
+            // 256-colour orange, understood by any modern terminal.
+            (true, Expiry::Soon) => format!("\x1b[38;5;208m{}\x1b[0m", row.status),
+            _ => row.status.clone(),
+        };
+        println!("{}  {}  {}  {status}", pad(&row.name, name_w), pad(&row.cn, cn_w), pad(&row.expires, expires_w));
+    }
+
+    let (ca, certs) = rows.split_first().expect("the CA row is always there");
+    if certs.is_empty() {
+        println!();
+        println!("No certificate issued yet -- run 'boringca <name>' to issue one.");
+    }
+    if matches!(ca.expiry, Expiry::Expired | Expiry::Soon) {
+        println!();
+        println!(
+            "The CA {} -- certificates can't outlive it; create a new one with 'boringca init --force'",
+            if ca.expiry == Expiry::Expired { "has expired" } else { "expires soon" }
+        );
+        println!("(and trust it again with 'boringca install-trust').");
+    } else {
+        let to_renew: Vec<&str> = certs
+            .iter()
+            .filter(|r| matches!(r.expiry, Expiry::Expired | Expiry::Soon))
+            .map(|r| r.name.as_str())
+            .collect();
+        if !to_renew.is_empty() {
+            println!();
+            println!("To renew, run:");
+            for name in to_renew {
+                println!("    boringca renew {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// boringca renew <name>
+// ---------------------------------------------------------------------
+
+/// Turn "renew <name>" into the "issue --force" that reissues the
+/// certificate: same name, CN, SANs and server/client usage, read back
+/// from the existing certificate; a fresh key and validity period.
+fn parse_renew_args(raw: &[String]) -> Result<IssueRequest, String> {
+    let args = parse_args(raw, &["days", "dir"], &[], 1)?;
+    let name = args
+        .positionals
+        .first()
+        .ok_or("missing <name>\n\nUsage: boringca renew <name> [OPTIONS]")?
+        .clone();
+    validate_name(&name)?;
+    let dir = ca_dir(args.flags.get("dir"))?;
+    let days = parse_days(&args.flags, DEFAULT_LEAF_DAYS)?;
+
+    let crt_path = dir.join("certs").join(format!("{name}.crt"));
+    if !crt_path.exists() {
+        return Err(format!(
+            "no certificate named '{name}' in {} (see 'boringca list')",
+            dir.display()
+        ));
+    }
+    let der = read_cert_der(&crt_path)?;
+    let invalid = || format!("{} is not a valid certificate", crt_path.display());
+    let info = parse_certificate(&der).ok_or_else(invalid)?;
+    let extensions = parse_extensions(info.extensions).ok_or_else(invalid)?;
+    let extension = |oid: &[u8]| extensions.iter().find(|(id, _)| *id == oid).map(|(_, value)| *value);
+    let cant_renew = |what: &str| {
+        format!(
+            "{} {what}, so it can't be renewed as is -- reissue it with \
+             'boringca issue {name} --force' and the options you want",
+            crt_path.display()
+        )
+    };
+
+    let cn = name_common_name(info.subject).ok_or_else(|| cant_renew("has no Common Name"))?;
+    let (eku, eku_label) = extension(OID_EXT_KEY_USAGE)
+        .and_then(parse_eku_extension)
+        .ok_or_else(|| cant_renew("has no plain serverAuth/clientAuth extended key usage"))?;
+    let (sans, san) = match extension(OID_SUBJECT_ALT_NAME) {
+        Some(value) => {
+            let (sans, label) =
+                parse_san_extension(value).ok_or_else(|| cant_renew("has a Subject Alternative Name boringca can't issue"))?;
+            (sans, Some(label))
+        }
+        None => (Vec::new(), None),
+    };
+
+    Ok(IssueRequest { name, dir, cn, days, eku, eku_label, san, sans, force: true })
+}
+
+fn cmd_renew(raw: &[String]) -> Result<(), String> {
+    let req = parse_renew_args(raw)?;
+    println!(
+        "Renewing '{}' with a new key (keeping CN=\"{}\", SAN={}, EKU={}) ...",
+        req.name,
+        req.cn,
+        req.san.as_deref().unwrap_or("(none)"),
+        req.eku_label
+    );
+    issue(req)
 }
 
 /// Restrict certificate short names to something safe to use as a file name
@@ -1821,5 +2157,87 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    // --- list / renew ----------------------------------------------------
+
+    #[test]
+    fn expiry_statuses() {
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(expiry_status(now + Duration::days(100), now), (Expiry::Valid, "100 days left".to_string()));
+        assert_eq!(expiry_status(now + Duration::days(31), now).0, Expiry::Valid);
+        assert_eq!(expiry_status(now + Duration::days(30), now).0, Expiry::Soon);
+        assert_eq!(expiry_status(now + Duration::days(1), now), (Expiry::Soon, "1 day left".to_string()));
+        assert_eq!(expiry_status(now + Duration::hours(5), now), (Expiry::Soon, "expires today".to_string()));
+        assert_eq!(expiry_status(now, now), (Expiry::Expired, "expired today".to_string()));
+        assert_eq!(expiry_status(now - Duration::days(3), now), (Expiry::Expired, "expired 3 days ago".to_string()));
+    }
+
+    #[test]
+    fn list_store() {
+        let tmp = TempDir::new("list");
+        let dir = tmp.0.join("store");
+        assert!(list_rows(&dir, OffsetDateTime::now_utc()).is_err(), "no CA");
+
+        create_ca(&dir, "List Root", 3650).unwrap();
+        cmd_issue(&issue_args(&dir, &["web", "--days", "10"])).unwrap();
+        cmd_issue(&issue_args(&dir, &["api", "--days", "400"])).unwrap();
+        fs::write(dir.join("certs/broken.crt"), "not a certificate").unwrap();
+        fs::write(dir.join("certs/.web.crt.tmp"), "staging leftover").unwrap();
+
+        let rows = list_rows(&dir, OffsetDateTime::now_utc()).unwrap();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["(CA)", "api", "broken", "web"]);
+        assert_eq!(rows[0].cn, "List Root");
+        assert_eq!(rows[0].expiry, Expiry::Valid);
+        assert_eq!(rows[1].expiry, Expiry::Valid);
+        assert_eq!(rows[2].expiry, Expiry::Unreadable);
+        assert_eq!(rows[3].expiry, Expiry::Soon);
+
+        // Two years later, the 400-day one has expired.
+        let later = OffsetDateTime::now_utc() + Duration::days(730);
+        assert_eq!(list_rows(&dir, later).unwrap()[1].expiry, Expiry::Expired);
+    }
+
+    #[test]
+    fn renew_keeps_names_and_usage() {
+        let tmp = TempDir::new("renew");
+        let dir = tmp.0.join("store");
+        create_ca(&dir, "Renew Root", 3650).unwrap();
+        cmd_issue(&issue_args(
+            &dir,
+            &["nas", "--both", "--cn", "My NAS", "--days", "5", "--san",
+              "dns:nas.lan,ip:192.168.1.10,ip:fe80::1,email:me@x.y,uri:https://nas.lan/a"],
+        ))
+        .unwrap();
+        cmd_issue(&issue_args(&dir, &["laptop", "--client", "--cn", "user@laptop"])).unwrap();
+
+        let req = parse_renew_args(&issue_args(&dir, &["nas"])).unwrap();
+        assert_eq!(req.cn, "My NAS");
+        assert_eq!(req.eku_label, "serverAuth,clientAuth");
+        assert_eq!(
+            req.san.as_deref(),
+            Some("dns:nas.lan,ip:192.168.1.10,ip:fe80::1,email:me@x.y,uri:https://nas.lan/a")
+        );
+        assert_eq!(req.sans.len(), 5);
+        assert_eq!(req.days, DEFAULT_LEAF_DAYS);
+        assert!(req.force);
+
+        let req = parse_renew_args(&issue_args(&dir, &["laptop", "--days", "90"])).unwrap();
+        assert_eq!((req.cn.as_str(), req.eku_label, req.san.as_deref(), req.days), ("user@laptop", "clientAuth", None, 90));
+
+        // End to end: new key, longer validity, same names.
+        let old_key = fs::read_to_string(dir.join("private/nas.key")).unwrap();
+        let old_der = cert_der(&dir.join("certs/nas.crt"));
+        cmd_renew(&issue_args(&dir, &["nas"])).unwrap();
+        assert_ne!(fs::read_to_string(dir.join("private/nas.key")).unwrap(), old_key);
+        let new_der = cert_der(&dir.join("certs/nas.crt"));
+        let (old, new) = (parse_certificate(&old_der).unwrap(), parse_certificate(&new_der).unwrap());
+        assert!(new.not_after > old.not_after + Duration::days(800));
+        assert_eq!(new.subject, old.subject);
+        assert_eq!(new.extensions, old.extensions, "same SANs, usages and CA key identifier");
+
+        let err = parse_renew_args(&issue_args(&dir, &["missing"])).err().unwrap();
+        assert!(err.contains("boringca list"), "{err}");
     }
 }
