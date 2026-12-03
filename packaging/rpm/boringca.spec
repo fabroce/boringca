@@ -1,5 +1,5 @@
 Name:           boringca
-Version:        5.1.0
+Version:        6.0.0
 Release:        1%{?dist}
 Summary:        Quickly create a CA and issue child certificates
 
@@ -46,6 +46,14 @@ install -Dm644 man/boringca.1 %{buildroot}%{_mandir}/man1/boringca.1
 %{_mandir}/man1/boringca.1*
 
 %changelog
+* Thu Dec 03 2026 Fabrice Dagorn <fabrice@dagorn.fr> - 6.0.0-1
+- New list command: the CA and issued certificates with their expiry,
+  expired ones in red and those expiring within 30 days in orange.
+- New renew command: reissues a certificate with a new key, keeping its
+  CN, SANs and server/client usage read back from the certificate.
+- "list" and "renew" are now subcommands: issue certificates with those
+  names with "boringca issue list" / "boringca issue renew".
+
 * Wed Oct 07 2026 Fabrice Dagorn <fabrice@dagorn.fr> - 5.1.0-1
 - New uninstall-trust command: removes the store's CA from the system
   trust store and from Firefox/Chromium NSS databases (the CA itself is

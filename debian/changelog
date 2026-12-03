@@ -1,3 +1,18 @@
+boringca (6.0.0) stable; urgency=medium
+
+  * New list command: shows the CA and every issued certificate with its
+    expiry date and days left; expired (or unreadable) ones in red, those
+    expiring within 30 days in orange (terminal only, honours NO_COLOR).
+  * New renew command: reissues a certificate with a fresh key pair and
+    validity, keeping the CN, SANs and server/client usage read back from
+    the existing certificate.
+  * Incompatible change: "list" and "renew" are now subcommands, so
+    "boringca list" no longer issues a certificate named "list" (use
+    "boringca issue list").
+  * Bash completion, man page and README updated accordingly.
+
+ -- Fabrice Dagorn <fabrice@dagorn.fr>  Thu, 03 Dec 2026 10:00:00 +0100
+
 boringca (5.1.0) stable; urgency=medium
 
   * New uninstall-trust command, the reverse of install-trust: removes the
